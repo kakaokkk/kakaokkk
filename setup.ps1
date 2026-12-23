@@ -10,6 +10,7 @@ $ProgressPreference = 'SilentlyContinue'
 $DriverRoot = Join-Path $PSScriptRoot 'Drivers'
 $ProgramFile = Join-Path $PSScriptRoot 'programs.txt'
 $script:NeedReboot = $false
+$BrowserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36'
 
 function Write-Step([string]$Text) { Write-Host "`n=== $Text ===" -ForegroundColor Cyan }
 function Write-Ok([string]$Text) { Write-Host "[완료] $Text" -ForegroundColor Green }
@@ -59,7 +60,7 @@ function Backup-Drivers {
 }
 
 function Restore-Drivers {
-    Write-Step '1/3 백업해 둔 드라이버 설치'
+    Write-Step '1/4 백업해 둔 드라이버 설치'
     $src = Get-LatestBackup $DriverRoot
     if (-not $src) { Write-Host '백업이 없어 건너뜁니다.'; return $true }
     pnputil.exe /add-driver "$src\*.inf" /subdirs /install | Out-Host
@@ -90,7 +91,7 @@ function Wait-Internet([int]$Minutes = 10) {
 }
 
 function Install-WindowsUpdateDrivers {
-    Write-Step '2/3 Windows 업데이트에서 드라이버 찾아 설치 (몇 분 걸릴 수 있습니다)'
+    Write-Step '2/4 Windows 업데이트에서 드라이버 찾아 설치 (몇 분 걸릴 수 있습니다)'
     try {
         $session = New-Object -ComObject Microsoft.Update.Session -ErrorAction Stop
         $searcher = $session.CreateUpdateSearcher()
@@ -178,7 +179,7 @@ function Install-Program([string]$Exe, $Program) {
 }
 
 function Install-Programs {
-    Write-Step '3/3 프로그램 설치'
+    Write-Step '3/4 프로그램 설치'
     $programs = @(Get-ProgramList $ProgramFile)
     if ($programs.Count -eq 0) { Write-Host 'programs.txt에 설치할 프로그램이 없습니다.'; return }
     $exe = Initialize-Winget
@@ -196,12 +197,134 @@ function Install-Programs {
     }
 }
 
+function Get-Gpus {
+    # 이름이 아직 "기본 디스플레이 어댑터"여도 하드웨어 ID로 제조사를 알 수 있음
+    $vendors = @{ 'VEN_10DE' = 'NVIDIA'; 'VEN_1002' = 'AMD'; 'VEN_8086' = 'Intel' }
+    foreach ($g in (Get-CimInstance Win32_VideoController)) {
+        if ("$($g.PNPDeviceID)" -match 'VEN_(10DE|1002|8086)') {
+            [pscustomobject]@{ Vendor = $vendors[$Matches[0]]; Name = "$($g.Name)"; Version = "$($g.DriverVersion)" }
+        }
+    }
+}
+
+function Test-Laptop { (Get-CimInstance Win32_ComputerSystem).PCSystemType -eq 2 }
+
+function Get-NvidiaLookup([int]$Type) {
+    $r = Invoke-WebRequest "https://www.nvidia.com/Download/API/lookupValueSearch.aspx?TypeID=$Type" -UseBasicParsing -TimeoutSec 60 -ErrorAction Stop
+    ([xml]$r.Content).SelectNodes('//LookupValue')
+}
+
+function Get-NvidiaShortName([string]$Name) {
+    ($Name -replace '\(.*?\)', '' -replace '\bNVIDIA\b', '' -replace '\s+', ' ').Trim()
+}
+
+function Find-NvidiaDriver([string]$GpuName, [bool]$Laptop) {
+    $want = Get-NvidiaShortName $GpuName
+    $all = @(Get-NvidiaLookup 3)
+    $found = @($all | Where-Object { (Get-NvidiaShortName $_.Name) -eq $want })
+    if ($found.Count -eq 0) {
+        # "GTX 1060 6GB"처럼 용량이 붙은 이름은 용량을 빼고 다시 찾음
+        $want = $want -replace '\s+\d+\s*GB\b', ''
+        $found = @($all | Where-Object { (Get-NvidiaShortName $_.Name) -eq $want })
+    }
+    if ($found.Count -gt 1) {
+        # 구형 모델은 데스크톱/노트북 이름이 같아서 제품군 이름으로 구분
+        $books = @(Get-NvidiaLookup 2 | Where-Object { $_.Name -match 'Notebook' } | ForEach-Object { $_.Value })
+        $found = @($found | Where-Object { ($books -contains $_.ParentID) -eq $Laptop })
+    }
+    if ($found.Count -eq 0) { throw "NVIDIA 제품 목록에서 '$GpuName'을(를) 찾지 못했습니다." }
+    $url = 'https://gfwsl.geforce.com/services_toolkit/services/com/nvidia/services/AjaxDriverService.php?func=DriverManualLookup' +
+        "&psfid=$($found[0].ParentID)&pfid=$($found[0].Value)&osID=57&languageCode=1033&isWHQL=1&dch=1&sort1=0&numberOfResults=1"
+    $info = (Invoke-RestMethod $url -TimeoutSec 60 -ErrorAction Stop).IDS[0].downloadInfo
+    if (-not $info.DownloadURL) { throw 'NVIDIA 최신 드라이버 정보를 가져오지 못했습니다.' }
+    [pscustomobject]@{ Version = "$($info.Version)"; Url = [Uri]::UnescapeDataString($info.DownloadURL) }
+}
+
+function ConvertTo-NvidiaVersion([string]$WindowsVersion) {
+    # 32.0.15.9730 -> 597.30
+    $d = $WindowsVersion -replace '\D', ''
+    if ($d.Length -lt 5) { return '' }
+    $d = $d.Substring($d.Length - 5)
+    $d.Substring(0, 3) + '.' + $d.Substring(3)
+}
+
+function Find-AmdDriver {
+    # AMD 공식 페이지의 "자동 감지 및 설치" 파일. 그래픽카드에 맞는 드라이버를 스스로 고름
+    $r = Invoke-WebRequest 'https://www.amd.com/en/support/download/drivers.html' -UseBasicParsing -UserAgent $BrowserAgent -TimeoutSec 60 -ErrorAction Stop
+    if ($r.Content -notmatch 'https://drivers\.amd\.com/[^"''\s<>]*minimalsetup[^"''\s<>]*\.exe') {
+        throw 'AMD 드라이버 다운로드 주소를 찾지 못했습니다.'
+    }
+    $Matches[0]
+}
+
+function Install-SignedExe([string]$Url, [string]$Publisher, [string]$Arguments) {
+    # 제조사 서명이 확인된 파일만 실행
+    $uri = [Uri]$Url
+    if ($uri.Scheme -ne 'https' -or $uri.Host -notmatch '\.(nvidia|amd)\.com$') { throw "제조사 주소가 아닙니다: $Url" }
+    $file = Join-Path $env:TEMP 'gpu_driver_setup.exe'
+    try {
+        Write-Host '내려받는 중... (용량이 커서 몇 분 걸릴 수 있습니다)'
+        Invoke-WebRequest $Url -OutFile $file -UseBasicParsing -UserAgent $BrowserAgent -Headers @{ Referer = 'https://www.amd.com/' } -ErrorAction Stop
+        $sig = Get-AuthenticodeSignature -LiteralPath $file
+        if ("$($sig.Status)" -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch $Publisher) { throw '설치 파일의 제조사 서명을 확인하지 못했습니다.' }
+        Write-Host '설치하는 중... (화면이 깜빡일 수 있습니다)'
+        (Start-Process $file -ArgumentList $Arguments -Wait -PassThru -ErrorAction Stop).ExitCode
+    } finally { Remove-Item -LiteralPath $file -Force -ErrorAction SilentlyContinue }
+}
+
+function Install-GpuDrivers {
+    # 설치하지 못한 항목의 이름을 돌려줌
+    Write-Step '4/4 최신 그래픽 드라이버 설치'
+    [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+    $gpus = @(Get-Gpus)
+    if ($gpus.Count -eq 0) { Write-Host 'NVIDIA/AMD/인텔 그래픽을 찾지 못해 건너뜁니다.'; return }
+    foreach ($g in $gpus) { Write-Host " - $($g.Vendor): $($g.Name) (현재 $($g.Version))" }
+
+    $nv = $gpus | Where-Object { $_.Vendor -eq 'NVIDIA' } | Select-Object -First 1
+    if ($nv) {
+        try {
+            $new = Find-NvidiaDriver $nv.Name (Test-Laptop)
+            if ((ConvertTo-NvidiaVersion $nv.Version) -eq $new.Version) { Write-Ok "NVIDIA 이미 최신 버전입니다 ($($new.Version))" }
+            else {
+                Write-Host "NVIDIA 최신 버전: $($new.Version)"
+                $code = Install-SignedExe $new.Url 'NVIDIA' '-s -noreboot'
+                if (@(0, 1) -notcontains $code) { throw "설치 프로그램 오류 (코드 $code)" }
+                $script:NeedReboot = $true
+                Write-Ok "NVIDIA 드라이버 $($new.Version)"
+            }
+        } catch { Write-Warn "NVIDIA: $($_.Exception.Message)"; 'NVIDIA 최신 그래픽 드라이버 (nvidia.com/drivers 에서 직접 설치)' }
+    }
+
+    $amd = $gpus | Where-Object { $_.Vendor -eq 'AMD' } | Select-Object -First 1
+    if ($amd) {
+        try {
+            $code = Install-SignedExe (Find-AmdDriver) 'Advanced Micro Devices' '-INSTALL'
+            $now = (Get-Gpus | Where-Object { $_.Vendor -eq 'AMD' } | Select-Object -First 1).Version
+            # AMD는 성공해도 0이 아닌 코드를 줄 수 있어 드라이버 버전이 바뀌었는지도 확인
+            if (@(0, 3010) -notcontains $code -and $now -eq $amd.Version) { throw "설치 프로그램 오류 (코드 $code)" }
+            $script:NeedReboot = $true
+            Write-Ok "AMD 드라이버 $now"
+        } catch { Write-Warn "AMD: $($_.Exception.Message)"; 'AMD 최신 그래픽 드라이버 (amd.com/support 에서 직접 설치)' }
+    }
+
+    if (($gpus | Where-Object { $_.Vendor -eq 'Intel' }) -and -not $nv -and -not $amd) {
+        # 인텔은 무인 설치 방법이 없어 공식 업데이트 도구만 설치
+        $exe = Initialize-Winget
+        $tool = [pscustomobject]@{ Id = 'Intel.IntelDriverAndSupportAssistant'; Name = '인텔 드라이버 업데이트 도구' }
+        if ($exe -and (Install-Program $exe $tool)) {
+            Write-Ok $tool.Name
+            Write-Warn '인텔 그래픽은 Windows 업데이트 버전이 설치됐습니다. 최신 버전은 "Intel Driver & Support Assistant"를 열어 설치하세요.'
+        } else { $tool.Name }
+    }
+}
+
 function Invoke-Setup {
     $problems = @()
     if (-not (Restore-Drivers)) { $problems += '백업 드라이버 일부' }
     if (Wait-Internet) {
         if (-not (Install-WindowsUpdateDrivers)) { $problems += 'Windows 업데이트 드라이버' }
         $problems += @(Install-Programs | ForEach-Object { $_.Name })
+        $problems += @(Install-GpuDrivers)
     } else {
         $problems += '인터넷 연결 안 됨 (온라인 드라이버/프로그램 설치 못 함)'
     }

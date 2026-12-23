@@ -2,3 +2,4 @@
 *.bat -text
 *.ps1 -text
 programs.txt -text
+settings.txt -text

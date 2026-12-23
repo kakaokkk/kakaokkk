@@ -1,7 +1,7 @@
 ﻿# 포맷 전 드라이버 백업 / 포맷 후 드라이버+프로그램 자동 설치
 # Windows 10/11 기본 PowerShell 5.1에서 동작합니다. bat 파일로 실행하세요.
 param(
-    [ValidateSet('Install', 'Backup')]
+    [ValidateSet('Install', 'Backup', 'Undo')]
     [string]$Mode = 'Install'
 )
 
@@ -9,6 +9,7 @@ $ErrorActionPreference = 'Continue'
 $ProgressPreference = 'SilentlyContinue'
 $DriverRoot = Join-Path $PSScriptRoot 'Drivers'
 $ProgramFile = Join-Path $PSScriptRoot 'programs.txt'
+$SettingFile = Join-Path $PSScriptRoot 'settings.txt'
 $script:NeedReboot = $false
 $BrowserAgent = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0 Safari/537.36'
 
@@ -60,7 +61,7 @@ function Backup-Drivers {
 }
 
 function Restore-Drivers {
-    Write-Step '1/4 백업해 둔 드라이버 설치'
+    Write-Step '1/5 백업해 둔 드라이버 설치'
     $src = Get-LatestBackup $DriverRoot
     if (-not $src) { Write-Host '백업이 없어 건너뜁니다.'; return $true }
     pnputil.exe /add-driver "$src\*.inf" /subdirs /install | Out-Host
@@ -91,7 +92,7 @@ function Wait-Internet([int]$Minutes = 10) {
 }
 
 function Install-WindowsUpdateDrivers {
-    Write-Step '2/4 Windows 업데이트에서 드라이버 찾아 설치 (몇 분 걸릴 수 있습니다)'
+    Write-Step '2/5 Windows 업데이트에서 드라이버 찾아 설치 (몇 분 걸릴 수 있습니다)'
     try {
         $session = New-Object -ComObject Microsoft.Update.Session -ErrorAction Stop
         $searcher = $session.CreateUpdateSearcher()
@@ -185,7 +186,7 @@ function Install-Program([string]$Exe, $Program) {
 }
 
 function Install-Programs {
-    Write-Step '3/4 프로그램 설치'
+    Write-Step '3/5 프로그램 설치'
     $programs = @(Get-ProgramList $ProgramFile)
     if ($programs.Count -eq 0) { Write-Host 'programs.txt에 설치할 프로그램이 없습니다.'; return }
     $exe = Initialize-Winget
@@ -280,7 +281,7 @@ function Install-SignedExe([string]$Url, [string]$Publisher, [string]$Arguments)
 
 function Install-GpuDrivers {
     # 설치하지 못한 항목의 이름을 돌려줌
-    Write-Step '4/4 최신 그래픽 드라이버 설치'
+    Write-Step '4/5 최신 그래픽 드라이버 설치'
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
     $gpus = @(Get-Gpus)
     if ($gpus.Count -eq 0) { Write-Host 'NVIDIA/AMD/인텔 그래픽을 찾지 못해 건너뜁니다.'; return }
@@ -324,6 +325,168 @@ function Install-GpuDrivers {
     }
 }
 
+function Set-Reg([string]$Path, [string]$Name, $Value, [string]$Type = 'DWord') {
+    # 이미 있는 키에 New-Item -Force를 쓰면 안의 값이 지워지므로 없을 때만 만듦
+    if (-not (Test-Path -LiteralPath $Path)) { New-Item -Path $Path -Force -ErrorAction Stop | Out-Null }
+    Set-ItemProperty -LiteralPath $Path -Name $Name -Value $Value -Type $Type -ErrorAction Stop
+}
+
+function Remove-Reg([string]$Path, [string]$Name) {
+    if (Get-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction SilentlyContinue) {
+        Remove-ItemProperty -LiteralPath $Path -Name $Name -ErrorAction Stop
+    }
+}
+
+function Invoke-PowerCfg([string[]]$Arguments) {
+    powercfg.exe $Arguments | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "powercfg $Arguments 실패 (코드 $LASTEXITCODE)" }
+}
+
+function New-BlankIcon([string]$Path) {
+    # 완전히 투명한 아이콘(16/32/48픽셀)을 직접 만듦
+    $images = foreach ($size in 16, 32, 48) {
+        $mask = [int]([Math]::Ceiling($size / 32) * 4) * $size
+        $b = New-Object byte[] (40 + $size * $size * 4 + $mask)
+        [BitConverter]::GetBytes(40).CopyTo($b, 0)
+        [BitConverter]::GetBytes($size).CopyTo($b, 4)
+        [BitConverter]::GetBytes($size * 2).CopyTo($b, 8)
+        $b[12] = 1; $b[14] = 32
+        for ($i = $b.Length - $mask; $i -lt $b.Length; $i++) { $b[$i] = 255 }
+        , @{ Size = $size; Bytes = $b }
+    }
+    $ms = New-Object IO.MemoryStream
+    $w = New-Object IO.BinaryWriter $ms
+    $w.Write([uint16]0); $w.Write([uint16]1); $w.Write([uint16]$images.Count)
+    $offset = 6 + 16 * $images.Count
+    foreach ($m in $images) {
+        $w.Write([byte]$m.Size); $w.Write([byte]$m.Size); $w.Write([uint16]0)
+        $w.Write([uint16]1); $w.Write([uint16]32)
+        $w.Write([uint32]$m.Bytes.Length); $w.Write([uint32]$offset)
+        $offset += $m.Bytes.Length
+    }
+    foreach ($m in $images) { $w.Write([byte[]]$m.Bytes) }
+    $w.Flush()
+    New-Item -ItemType Directory -Path (Split-Path $Path) -Force -ErrorAction Stop | Out-Null
+    [IO.File]::WriteAllBytes($Path, $ms.ToArray())
+}
+
+function Get-OneDriveUninstall {
+    foreach ($root in 'HKCU:\Software', 'HKLM:\SOFTWARE', 'HKLM:\SOFTWARE\WOW6432Node') {
+        $p = Get-ItemProperty -LiteralPath "$root\Microsoft\Windows\CurrentVersion\Uninstall\OneDriveSetup.exe" -ErrorAction SilentlyContinue
+        if ($p.UninstallString) { $p.UninstallString }
+    }
+}
+
+function Test-FoldersInOneDrive {
+    foreach ($f in 'Desktop', 'MyDocuments', 'MyPictures') {
+        if ([Environment]::GetFolderPath($f) -match '\\OneDrive') { return $true }
+    }
+    return $false
+}
+
+function Remove-OneDrive {
+    # 프로그램만 제거. 사용자 파일이 든 OneDrive 폴더는 절대 지우지 않음
+    $commands = @(Get-OneDriveUninstall)
+    if ($commands.Count -eq 0) { Write-Host '원드라이브가 이미 없습니다.'; return }
+    if (Test-FoldersInOneDrive) {
+        throw '바탕화면/문서/사진 폴더가 원드라이브에 연결되어 있어 파일 보호를 위해 제거하지 않았습니다. 원드라이브 설정에서 "백업 중지"를 한 뒤 다시 실행하세요.'
+    }
+    Get-Process OneDrive -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    foreach ($c in $commands) {
+        if ($c -notmatch '^"?(.+?\.exe)"?\s*(.*)$') { continue }
+        $proc = Start-Process $Matches[1] -ArgumentList $Matches[2] -PassThru -ErrorAction Stop
+        [void]$proc.WaitForExit(180000)
+    }
+    for ($i = 0; $i -lt 10 -and @(Get-OneDriveUninstall).Count -gt 0; $i++) { Start-Sleep -Seconds 2 }
+    if (@(Get-OneDriveUninstall).Count -gt 0) { throw '제거가 끝나지 않았습니다. 설정 > 앱에서 직접 제거하세요.' }
+}
+
+$HighPerf = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
+$Balanced = '381b4222-f694-41f0-9685-ff5bb260df2e'
+$MenuKey = 'HKLM:\SOFTWARE\Classes\DesktopBackground\Shell\OneClickControlPanel'
+$ShellIcons = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons'
+$TelemetryKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection'
+$ToastKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\PushNotifications'
+
+# settings.txt의 ID별 적용(On) / 되돌리기(Off)
+$SettingActions = @{
+    ControlPanelMenu = @{
+        On  = {
+            Set-Reg $MenuKey '(default)' '제어판' 'String'
+            Set-Reg $MenuKey 'Icon' 'control.exe' 'String'
+            Set-Reg "$MenuKey\command" '(default)' 'control.exe' 'String'
+        }
+        Off = { if (Test-Path -LiteralPath $MenuKey) { Remove-Item -LiteralPath $MenuKey -Recurse -Force -ErrorAction Stop } }
+    }
+    HighPerformance  = @{
+        On  = {
+            try { Invoke-PowerCfg '/setactive', $HighPerf }
+            catch {
+                # 일부 노트북은 고성능 항목이 숨겨져 있어 만든 뒤 다시 시도
+                Invoke-PowerCfg '/duplicatescheme', $HighPerf, $HighPerf
+                Invoke-PowerCfg '/setactive', $HighPerf
+            }
+        }
+        Off = { Invoke-PowerCfg '/setactive', $Balanced }
+    }
+    NoSleepOnAC      = @{
+        On  = { Invoke-PowerCfg '/change', 'standby-timeout-ac', '0' }
+        Off = { Invoke-PowerCfg '/change', 'standby-timeout-ac', '30' }
+    }
+    HibernateOff     = @{
+        On  = { Invoke-PowerCfg '/hibernate', 'off' }
+        Off = { Invoke-PowerCfg '/hibernate', 'on' }
+    }
+    LessTelemetry    = @{
+        On  = { Set-Reg $TelemetryKey 'AllowTelemetry' 1 }   # 1 = 필수 데이터만 (Home/Pro에서 가능한 최소)
+        Off = { Remove-Reg $TelemetryKey 'AllowTelemetry' }
+    }
+    NoShortcutArrow  = @{
+        On  = {
+            $icon = Join-Path $env:ProgramData 'OneClickSetup\blank.ico'
+            New-BlankIcon $icon
+            Set-Reg $ShellIcons '29' "$icon,0" 'String'
+        }
+        Off = { Remove-Reg $ShellIcons '29' }
+    }
+    NotificationsOff = @{
+        On  = { Set-Reg $ToastKey 'ToastEnabled' 0 }
+        Off = { Set-Reg $ToastKey 'ToastEnabled' 1 }
+    }
+    RemoveOneDrive   = @{
+        On  = { Remove-OneDrive }
+        Off = {
+            $setup = "$env:SystemRoot\System32\OneDriveSetup.exe", "$env:SystemRoot\SysWOW64\OneDriveSetup.exe" |
+                Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+            if (-not $setup) { throw 'onedrive.com 에서 받아 다시 설치하세요.' }
+            Start-Process $setup -ErrorAction Stop
+        }
+    }
+    RemoveCortana    = @{
+        On  = {
+            $app = Get-AppxPackage -AllUsers -Name Microsoft.549981C3F5F10 -ErrorAction Stop
+            if ($app) { $app | Remove-AppxPackage -AllUsers -ErrorAction Stop }
+            else { Write-Host '코타나가 이미 없습니다.' }
+        }
+        Off = { Write-Host '코타나는 필요하면 Microsoft Store에서 다시 설치하세요.' }
+    }
+}
+
+function Set-WindowsSettings([string]$Way = 'On') {
+    # 적용하지 못한 항목의 이름을 돌려줌
+    if ($Way -eq 'On') { Write-Step '5/5 윈도우 설정' } else { Write-Step '윈도우 설정 되돌리기' }
+    if (-not (Test-Path -LiteralPath $SettingFile)) { Write-Host 'settings.txt가 없어 건너뜁니다.'; return }
+    foreach ($s in @(Get-ProgramList $SettingFile)) {
+        $action = $SettingActions[$s.Id]
+        if (-not $action) { Write-Warn "모르는 설정입니다: $($s.Id)"; $s.Name; continue }
+        try {
+            & $action[$Way] | Out-Null
+            $script:NeedReboot = $true
+            if ($Way -eq 'On') { Write-Ok $s.Name } else { Write-Ok "되돌림: $($s.Name)" }
+        } catch { Write-Warn "$($s.Name): $($_.Exception.Message)"; $s.Name }
+    }
+}
+
 function Invoke-Setup {
     $problems = @()
     if (-not (Restore-Drivers)) { $problems += '백업 드라이버 일부' }
@@ -337,13 +500,18 @@ function Invoke-Setup {
         $problems += '인터넷 연결 안 됨 (온라인 드라이버/프로그램 설치 못 함)'
     }
 
+    $problems += @(Set-WindowsSettings)   # 인터넷이 없어도 적용
+    Show-Result $problems
+}
+
+function Show-Result($Problems) {
     Write-Step '결과'
-    if ($problems.Count -eq 0) { Write-Ok '모두 설치했습니다!' }
+    if (@($Problems).Count -eq 0) { Write-Ok '모두 끝났습니다!' }
     else {
-        Write-Warn '아래 항목은 설치하지 못했습니다. 다시 실행하면 재시도합니다.'
-        $problems | ForEach-Object { Write-Host "  - $_" }
+        Write-Warn '아래 항목은 처리하지 못했습니다. 다시 실행하면 재시도합니다.'
+        $Problems | ForEach-Object { Write-Host "  - $_" }
     }
-    if ($script:NeedReboot) { Write-Warn '설치를 마무리하려면 PC를 다시 시작하세요.' }
+    if ($script:NeedReboot) { Write-Warn '마무리하려면 PC를 다시 시작하세요.' }
 }
 
 # 점(.)으로 불러오면 함수만 정의 (테스트용)
@@ -362,7 +530,11 @@ if (-not (Test-Admin)) {
 
 try { Start-Transcript -Path (Join-Path $PSScriptRoot 'log.txt') -Append -ErrorAction Stop | Out-Null } catch { }
 try {
-    if ($Mode -eq 'Backup') { Backup-Drivers } else { Invoke-Setup }
+    switch ($Mode) {
+        'Backup' { Backup-Drivers }
+        'Undo' { Show-Result @(Set-WindowsSettings 'Off') }
+        default { Invoke-Setup }
+    }
 } catch {
     Write-Host "[오류] $($_.Exception.Message)" -ForegroundColor Red
 } finally {

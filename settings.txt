@@ -1,0 +1,13 @@
+﻿# 자동으로 적용할 윈도우 설정 (메모장으로 수정)
+# 빼려면 줄 앞에 #을 붙이고, 넣으려면 #을 지우세요.
+# 되돌리려면 3_윈도우설정_되돌리기.bat 을 실행하세요. (여기서 켜진 항목만 되돌립니다)
+
+ControlPanelMenu | 바탕화면 우클릭에 제어판 추가
+HighPerformance | 고성능 전원 모드
+NoSleepOnAC | 전원 연결 시 자동 절전 안 함
+LessTelemetry | 진단 데이터 수집 줄이기
+HibernateOff | 최대 절전 모드 끄기 (빠른 시작도 꺼짐)
+NoShortcutArrow | 바로가기 아이콘 화살표 제거
+NotificationsOff | 윈도우 알림 끄기
+RemoveOneDrive | 원드라이브 제거 (내 파일은 지우지 않음)
+RemoveCortana | 코타나 제거

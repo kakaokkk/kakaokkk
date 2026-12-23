@@ -1,0 +1,15 @@
+﻿# 설치할 프로그램 목록 (메모장으로 수정)
+# 형식: winget ID | 이름
+# 빼려면 줄 앞에 #을 붙이고, 넣으려면 #을 지우세요.
+# 다른 프로그램 ID 찾기: 명령 프롬프트에서  winget search 이름
+# ID는 대소문자까지 똑같이 적어야 합니다.
+
+Google.Chrome | 크롬
+Kakao.KakaoTalk | 카카오톡
+Bandisoft.Bandizip | 반디집
+Daum.PotPlayer | 팟플레이어
+Adobe.Acrobat.Reader.64-bit | 어도비 PDF 리더
+
+# NAVER.Whale | 네이버 웨일
+# Bandisoft.Honeyview | 꿀뷰
+# Notepad++.Notepad++ | 노트패드++

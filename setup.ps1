@@ -1,0 +1,240 @@
+﻿# 포맷 전 드라이버 백업 / 포맷 후 드라이버+프로그램 자동 설치
+# Windows 10/11 기본 PowerShell 5.1에서 동작합니다. bat 파일로 실행하세요.
+param(
+    [ValidateSet('Install', 'Backup')]
+    [string]$Mode = 'Install'
+)
+
+$ErrorActionPreference = 'Continue'
+$ProgressPreference = 'SilentlyContinue'
+$DriverRoot = Join-Path $PSScriptRoot 'Drivers'
+$ProgramFile = Join-Path $PSScriptRoot 'programs.txt'
+$script:NeedReboot = $false
+
+function Write-Step([string]$Text) { Write-Host "`n=== $Text ===" -ForegroundColor Cyan }
+function Write-Ok([string]$Text) { Write-Host "[완료] $Text" -ForegroundColor Green }
+function Write-Warn([string]$Text) { Write-Host "[주의] $Text" -ForegroundColor Yellow }
+
+function Test-Admin {
+    $id = [Security.Principal.WindowsIdentity]::GetCurrent()
+    (New-Object Security.Principal.WindowsPrincipal $id).IsInRole(
+        [Security.Principal.WindowsBuiltInRole]::Administrator)
+}
+
+function Get-ProgramList([string]$Path) {
+    # "ID | 이름" 형식. #으로 시작하는 줄과 빈 줄은 무시
+    foreach ($line in (Get-Content -LiteralPath $Path -Encoding UTF8 -ErrorAction Stop)) {
+        $line = $line.Trim()
+        if (-not $line -or $line.StartsWith('#')) { continue }
+        $parts = $line.Split('|')
+        $id = $parts[0].Trim()
+        if (-not $id) { continue }
+        $name = $id
+        if ($parts.Count -gt 1 -and $parts[1].Trim()) { $name = $parts[1].Trim() }
+        [pscustomobject]@{ Id = $id; Name = $name }
+    }
+}
+
+function Get-LatestBackup([string]$Root) {
+    # 폴더 이름이 날짜라서 이름순 마지막이 최신. 드라이버가 들어있는 폴더만 사용
+    if (-not (Test-Path -LiteralPath $Root)) { return }
+    Get-ChildItem -LiteralPath $Root -Directory | Sort-Object Name -Descending |
+        Where-Object { Get-ChildItem -LiteralPath $_.FullName -Recurse -Filter *.inf | Select-Object -First 1 } |
+        Select-Object -First 1 -ExpandProperty FullName
+}
+
+function Backup-Drivers {
+    Write-Step '현재 PC 드라이버 백업'
+    $dest = Join-Path $DriverRoot (Get-Date -Format 'yyyyMMdd_HHmmss')
+    New-Item -ItemType Directory -Path $dest -Force -ErrorAction Stop | Out-Null
+    pnputil.exe /export-driver * "$dest" | Out-Host
+    $code = $LASTEXITCODE
+    $count = @(Get-ChildItem -LiteralPath $dest -Recurse -Filter *.inf).Count
+    if ($count -eq 0) { throw '백업된 드라이버가 없습니다. 아직 포맷하지 마세요.' }
+    if ($code -ne 0) { Write-Warn "일부 드라이버가 백업되지 않았을 수 있습니다 (코드 $code). 위 내용을 확인하세요." }
+    Write-Ok "드라이버 $count 개 백업: $dest"
+    if ($dest.StartsWith($env:SystemDrive, [StringComparison]::OrdinalIgnoreCase)) {
+        Write-Warn "지금 $env:SystemDrive 드라이브에 저장됐습니다. 포맷하면 지워지니 이 폴더 전체를 USB로 복사하세요!"
+    }
+}
+
+function Restore-Drivers {
+    Write-Step '1/3 백업해 둔 드라이버 설치'
+    $src = Get-LatestBackup $DriverRoot
+    if (-not $src) { Write-Host '백업이 없어 건너뜁니다.'; return $true }
+    pnputil.exe /add-driver "$src\*.inf" /subdirs /install | Out-Host
+    $code = $LASTEXITCODE
+    # 0 정상, 259 이미 최신, 3010/1641 재부팅 필요
+    if ($code -eq 3010 -or $code -eq 1641) { $script:NeedReboot = $true }
+    if (@(0, 259, 3010, 1641) -contains $code) { Write-Ok '드라이버 복원'; return $true }
+    Write-Warn "일부 드라이버를 설치하지 못했습니다 (코드 $code)"
+    return $false
+}
+
+function Test-Internet {
+    try {
+        $r = Invoke-WebRequest 'http://www.msftconnecttest.com/connecttest.txt' -UseBasicParsing -TimeoutSec 5 -ErrorAction Stop
+        return ([string]$r.Content).Contains('Microsoft Connect Test')
+    } catch { return $false }
+}
+
+function Wait-Internet([int]$Minutes = 10) {
+    if (Test-Internet) { return $true }
+    Write-Warn "인터넷에 연결되어 있지 않습니다. 랜선을 꽂거나 와이파이를 연결하면 자동으로 계속합니다. (최대 $Minutes 분 대기)"
+    $end = (Get-Date).AddMinutes($Minutes)
+    while ((Get-Date) -lt $end) {
+        Start-Sleep -Seconds 5
+        if (Test-Internet) { return $true }
+    }
+    return $false
+}
+
+function Install-WindowsUpdateDrivers {
+    Write-Step '2/3 Windows 업데이트에서 드라이버 찾아 설치 (몇 분 걸릴 수 있습니다)'
+    try {
+        $session = New-Object -ComObject Microsoft.Update.Session -ErrorAction Stop
+        $searcher = $session.CreateUpdateSearcher()
+        $searcher.ServerSelection = 2   # Windows Update
+        $found = $searcher.Search("IsInstalled=0 and IsHidden=0 and Type='Driver'")
+        $list = New-Object -ComObject Microsoft.Update.UpdateColl
+        foreach ($u in $found.Updates) {
+            # BIOS/펌웨어는 설치 중 전원이 꺼지면 위험하므로 자동 설치하지 않음
+            if ("$($u.DriverClass) $($u.Title)" -match 'firmware|펌웨어|\bBIOS\b') {
+                Write-Host "건너뜀(펌웨어): $($u.Title)"; continue
+            }
+            if ($u.InstallationBehavior.CanRequestUserInput) { Write-Host "건너뜀(수동 설치 필요): $($u.Title)"; continue }
+            if (-not $u.EulaAccepted) { $u.AcceptEula() }
+            Write-Host " - $($u.Title)"
+            [void]$list.Add($u)
+        }
+        if ($list.Count -eq 0) { Write-Ok '추가로 설치할 드라이버가 없습니다'; return $true }
+
+        $down = $session.CreateUpdateDownloader()
+        $down.Updates = $list
+        [void]$down.Download()
+        $ready = New-Object -ComObject Microsoft.Update.UpdateColl
+        foreach ($u in $list) { if ($u.IsDownloaded) { [void]$ready.Add($u) } }
+        if ($ready.Count -eq 0) { throw '드라이버를 내려받지 못했습니다.' }
+
+        $inst = $session.CreateUpdateInstaller()
+        $inst.Updates = $ready
+        $result = $inst.Install()
+        if ($result.RebootRequired) { $script:NeedReboot = $true }
+        $okCount = 0
+        for ($i = 0; $i -lt $ready.Count; $i++) {
+            if ($result.GetUpdateResult($i).ResultCode -eq 2) { $okCount++ }
+            else { Write-Warn "설치 실패: $($ready.Item($i).Title)" }
+        }
+        Write-Ok "드라이버 $okCount / $($list.Count) 개 설치"
+        return ($okCount -eq $list.Count)
+    } catch {
+        Write-Warn "Windows 업데이트 드라이버 설치 실패: $($_.Exception.Message)"
+        return $false
+    }
+}
+
+function Find-Winget {
+    $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $path = Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\winget.exe'
+    if (Test-Path -LiteralPath $path) { return $path }
+}
+
+function Test-Winget([string]$Exe) {
+    if (-not $Exe) { return $false }
+    try {
+        & $Exe search --id Google.Chrome -e --source winget --accept-source-agreements | Out-Null
+        return ($LASTEXITCODE -eq 0)
+    } catch { return $false }
+}
+
+function Initialize-Winget {
+    # 갓 설치한 윈도우는 winget이 없거나 너무 오래돼 동작하지 않을 수 있어 확인 후 복구
+    $exe = Find-Winget
+    if (Test-Winget $exe) { return $exe }
+    Write-Host 'winget(윈도우 공식 설치 도구)을 준비합니다...'
+    try {
+        Add-AppxPackage -RegisterByFamilyName -MainPackage Microsoft.DesktopAppInstaller_8wekyb3d8bbwe -ErrorAction Stop
+    } catch { Write-Host '앱 설치 관리자가 없어 새로 설치합니다.' }
+    $exe = Find-Winget
+    if (Test-Winget $exe) { return $exe }
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        Install-PackageProvider -Name NuGet -MinimumVersion 2.8.5.201 -Force -ErrorAction Stop | Out-Null
+        Install-Module Microsoft.WinGet.Client -Repository PSGallery -Force -ErrorAction Stop | Out-Null
+        Import-Module Microsoft.WinGet.Client -ErrorAction Stop
+        Repair-WinGetPackageManager -Latest -Force -ErrorAction Stop | Out-Null
+    } catch { Write-Warn "winget 복구 실패: $($_.Exception.Message)" }
+    $exe = Find-Winget
+    if (Test-Winget $exe) { return $exe }
+}
+
+function Install-Program([string]$Exe, $Program) {
+    & $Exe install --id $Program.Id -e --source winget --silent --accept-package-agreements --accept-source-agreements | Out-Host
+    $code = $LASTEXITCODE
+    if ($code -eq -1978334967 -or $code -eq 3010) { $script:NeedReboot = $true }  # 재부팅하면 완료
+    # 0 정상, 이미 최신 버전, 이미 설치됨, 재부팅 필요
+    return (@(0, -1978335189, -1978335135, -1978334967, 3010) -contains $code)
+}
+
+function Install-Programs {
+    Write-Step '3/3 프로그램 설치'
+    $programs = @(Get-ProgramList $ProgramFile)
+    if ($programs.Count -eq 0) { Write-Host 'programs.txt에 설치할 프로그램이 없습니다.'; return }
+    $exe = Initialize-Winget
+    if (-not $exe) {
+        Write-Warn 'winget을 사용할 수 없습니다. Microsoft Store에서 "앱 설치 관리자"를 업데이트한 뒤 다시 실행하세요.'
+        return $programs
+    }
+    $i = 0
+    foreach ($p in $programs) {
+        $i++
+        Write-Host "`n[$i/$($programs.Count)] $($p.Name)" -ForegroundColor White
+        $ok = Install-Program $exe $p
+        if (-not $ok) { Write-Host '다시 시도합니다...'; $ok = Install-Program $exe $p }
+        if ($ok) { Write-Ok $p.Name } else { Write-Warn "$($p.Name) 설치 실패"; $p }
+    }
+}
+
+function Invoke-Setup {
+    $problems = @()
+    if (-not (Restore-Drivers)) { $problems += '백업 드라이버 일부' }
+    if (Wait-Internet) {
+        if (-not (Install-WindowsUpdateDrivers)) { $problems += 'Windows 업데이트 드라이버' }
+        $problems += @(Install-Programs | ForEach-Object { $_.Name })
+    } else {
+        $problems += '인터넷 연결 안 됨 (온라인 드라이버/프로그램 설치 못 함)'
+    }
+
+    Write-Step '결과'
+    if ($problems.Count -eq 0) { Write-Ok '모두 설치했습니다!' }
+    else {
+        Write-Warn '아래 항목은 설치하지 못했습니다. 다시 실행하면 재시도합니다.'
+        $problems | ForEach-Object { Write-Host "  - $_" }
+    }
+    if ($script:NeedReboot) { Write-Warn '설치를 마무리하려면 PC를 다시 시작하세요.' }
+}
+
+# 점(.)으로 불러오면 함수만 정의 (테스트용)
+if ($MyInvocation.InvocationName -eq '.') { return }
+
+if (-not (Test-Admin)) {
+    try {
+        Start-Process powershell.exe -Verb RunAs -ErrorAction Stop -ArgumentList `
+            "-NoProfile -ExecutionPolicy Bypass -File `"$PSCommandPath`" -Mode $Mode"
+    } catch {
+        Write-Warn '관리자 권한이 필요합니다. 다시 실행해서 "예"를 눌러 주세요.'
+        [void](Read-Host '엔터를 누르면 닫힙니다')
+    }
+    exit
+}
+
+try { Start-Transcript -Path (Join-Path $PSScriptRoot 'log.txt') -Append -ErrorAction Stop | Out-Null } catch { }
+try {
+    if ($Mode -eq 'Backup') { Backup-Drivers } else { Invoke-Setup }
+} catch {
+    Write-Host "[오류] $($_.Exception.Message)" -ForegroundColor Red
+} finally {
+    try { Stop-Transcript | Out-Null } catch { }
+}
+[void](Read-Host "`n엔터를 누르면 닫힙니다")

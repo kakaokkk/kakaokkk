@@ -403,6 +403,8 @@ function Remove-OneDrive {
 
 $HighPerf = '8c5e7fda-e8bf-4a96-9a85-a6e23a8c635c'
 $Balanced = '381b4222-f694-41f0-9685-ff5bb260df2e'
+# 이 키가 비어 있으면 윈도우 11이 예전 우클릭 메뉴를 사용함 (윈도우 10에서는 영향 없음)
+$ClassicMenuKey = 'HKCU:\Software\Classes\CLSID\{86ca1aa0-34aa-4e8b-a509-50c905bae2a2}'
 $MenuKey = 'HKLM:\SOFTWARE\Classes\DesktopBackground\Shell\OneClickControlPanel'
 $ShellIcons = 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Explorer\Shell Icons'
 $TelemetryKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows\DataCollection'
@@ -410,6 +412,10 @@ $ToastKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\PushNotifications'
 
 # settings.txt의 ID별 적용(On) / 되돌리기(Off)
 $SettingActions = @{
+    ClassicMenu      = @{
+        On  = { Set-Reg "$ClassicMenuKey\InprocServer32" '(default)' '' 'String' }
+        Off = { if (Test-Path -LiteralPath $ClassicMenuKey) { Remove-Item -LiteralPath $ClassicMenuKey -Recurse -Force -ErrorAction Stop } }
+    }
     ControlPanelMenu = @{
         On  = {
             Set-Reg $MenuKey '(default)' '제어판' 'String'

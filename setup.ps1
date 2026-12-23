@@ -103,7 +103,6 @@ function Install-WindowsUpdateDrivers {
             if ("$($u.DriverClass) $($u.Title)" -match 'firmware|펌웨어|\bBIOS\b') {
                 Write-Host "건너뜀(펌웨어): $($u.Title)"; continue
             }
-            if ($u.InstallationBehavior.CanRequestUserInput) { Write-Host "건너뜀(수동 설치 필요): $($u.Title)"; continue }
             if (-not $u.EulaAccepted) { $u.AcceptEula() }
             Write-Host " - $($u.Title)"
             [void]$list.Add($u)
@@ -119,6 +118,7 @@ function Install-WindowsUpdateDrivers {
 
         $inst = $session.CreateUpdateInstaller()
         $inst.Updates = $ready
+        try { $inst.ForceQuiet = $true } catch { }   # 질문 창 없이 설치
         $result = $inst.Install()
         if ($result.RebootRequired) { $script:NeedReboot = $true }
         $okCount = 0
@@ -171,8 +171,14 @@ function Initialize-Winget {
 }
 
 function Install-Program([string]$Exe, $Program) {
-    & $Exe install --id $Program.Id -e --source winget --silent --accept-package-agreements --accept-source-agreements | Out-Host
-    $code = $LASTEXITCODE
+    # 출력을 파이프로 넘기면 winget이 진행률을 숨기므로 콘솔에 직접 표시하게 함
+    # -Wait는 설치 후 자동 실행된 프로그램(카카오톡 등)이 꺼질 때까지 기다리므로 쓰지 않음
+    $proc = Start-Process $Exe -NoNewWindow -PassThru -ErrorAction Stop -ArgumentList `
+        "install --id $($Program.Id) -e --source winget --silent --accept-package-agreements --accept-source-agreements"
+    $null = $proc.Handle   # PowerShell 5.1에서 ExitCode를 읽으려면 필요
+    $proc.WaitForExit()
+    $code = $proc.ExitCode
+    if ($code -ne 0) { Write-Host "(winget 코드 $code)" }
     if ($code -eq -1978334967 -or $code -eq 3010) { $script:NeedReboot = $true }  # 재부팅하면 완료
     # 0 정상, 이미 최신 버전, 이미 설치됨, 재부팅 필요
     return (@(0, -1978335189, -1978335135, -1978334967, 3010) -contains $code)
@@ -323,6 +329,8 @@ function Invoke-Setup {
     if (-not (Restore-Drivers)) { $problems += '백업 드라이버 일부' }
     if (Wait-Internet) {
         if (-not (Install-WindowsUpdateDrivers)) { $problems += 'Windows 업데이트 드라이버' }
+        # 랜/와이파이 드라이버가 바뀌면 잠시 끊길 수 있어 다시 연결될 때까지 기다림
+        [void](Wait-Internet)
         $problems += @(Install-Programs | ForEach-Object { $_.Name })
         $problems += @(Install-GpuDrivers)
     } else {

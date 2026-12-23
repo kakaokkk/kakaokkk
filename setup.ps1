@@ -493,6 +493,38 @@ function Set-WindowsSettings([string]$Way = 'On') {
     }
 }
 
+function Get-DefaultBrowserId {
+    # 최신 윈도우 11은 UserChoiceLatest, 그 외에는 UserChoice에 저장
+    $base = 'HKCU:\Software\Microsoft\Windows\Shell\Associations\UrlAssociations\https'
+    foreach ($key in "$base\UserChoiceLatest\ProgId", "$base\UserChoice") {
+        $id = (Get-ItemProperty -LiteralPath $key -Name ProgId -ErrorAction SilentlyContinue).ProgId
+        if ($id) { return "$id" }
+    }
+}
+
+function Get-ChromeSettingsUri {
+    # 크롬이 등록되어 있으면 기본 앱 설정 화면 주소를 돌려줌
+    foreach ($hive in @('HKLM', 'registeredAppMachine'), @('HKCU', 'registeredAppUser')) {
+        $apps = Get-Item -LiteralPath "$($hive[0]):\SOFTWARE\RegisteredApplications" -ErrorAction SilentlyContinue
+        $name = @($apps.Property) | Where-Object { $_ -match '^Google Chrome(\.|$)' } | Select-Object -First 1
+        if (-not $name) { continue }
+        if ([Environment]::OSVersion.Version.Build -lt 22000) { return 'ms-settings:defaultapps' }
+        return "ms-settings:defaultapps?$($hive[1])=$([Uri]::EscapeDataString($name))"
+    }
+}
+
+function Request-ChromeDefault {
+    # 윈도우가 프로그램의 기본 브라우저 변경을 막으므로, 화면을 열어 주고 사용자가 직접 누르게 함
+    $uri = Get-ChromeSettingsUri
+    if (-not $uri) { return }
+    Write-Step '크롬을 기본 브라우저로'
+    if ("$(Get-DefaultBrowserId)" -like 'ChromeHTML*') { Write-Ok '크롬이 이미 기본 브라우저입니다'; return }
+    try { Start-Process $uri -ErrorAction Stop }
+    catch { Write-Warn '설정 > 앱 > 기본 앱에서 Chrome을 기본값으로 바꿔 주세요.'; return }
+    if ($uri -like '*=*') { Write-Warn '방금 열린 설정 창에서 맨 위 [기본값으로 설정] 버튼을 눌러 주세요.' }
+    else { Write-Warn '방금 열린 설정 창에서 [웹 브라우저] 아래를 눌러 Chrome을 선택해 주세요.' }
+}
+
 function Invoke-Setup {
     $problems = @()
     if (-not (Restore-Drivers)) { $problems += '백업 드라이버 일부' }
@@ -508,6 +540,7 @@ function Invoke-Setup {
 
     $problems += @(Set-WindowsSettings)   # 인터넷이 없어도 적용
     Show-Result $problems
+    Request-ChromeDefault
 }
 
 function Show-Result($Problems) {

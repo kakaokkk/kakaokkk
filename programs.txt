@@ -8,7 +8,7 @@ Google.Chrome | 크롬
 Kakao.KakaoTalk | 카카오톡
 Bandisoft.Bandizip | 반디집
 Daum.PotPlayer | 팟플레이어
-Adobe.Acrobat.Reader.64-bit | 어도비 PDF 리더
+SumatraPDF.SumatraPDF | 수마트라 PDF
 
 # NAVER.Whale | 네이버 웨일
 # Bandisoft.Honeyview | 꿀뷰

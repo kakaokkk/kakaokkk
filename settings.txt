@@ -8,7 +8,10 @@ HighPerformance | 고성능 전원 모드
 NoSleepOnAC | 전원 연결 시 자동 절전 안 함
 LessTelemetry | 진단 데이터 수집 줄이기
 HibernateOff | 최대 절전 모드 끄기 (빠른 시작도 꺼짐)
-NoShortcutArrow | 바로가기 아이콘 화살표 제거
 NotificationsOff | 윈도우 알림 끄기
 RemoveOneDrive | 원드라이브 제거 (내 파일은 지우지 않음)
 RemoveCortana | 코타나 제거
+
+# 일부 PC에서 화살표 자리가 검은 네모로 나와 기본으로 꺼 둠
+# 검은 네모가 나오면 4_아이콘_검은네모_고치기.bat 실행
+# NoShortcutArrow | 바로가기 아이콘 화살표 제거

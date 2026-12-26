@@ -1,7 +1,7 @@
 ﻿# 포맷 전 드라이버 백업 / 포맷 후 드라이버+프로그램 자동 설치
 # Windows 10/11 기본 PowerShell 5.1에서 동작합니다. bat 파일로 실행하세요.
 param(
-    [ValidateSet('Install', 'Backup', 'Undo')]
+    [ValidateSet('Install', 'Backup', 'Undo', 'FixIcons')]
     [string]$Mode = 'Install'
 )
 
@@ -343,7 +343,7 @@ function Invoke-PowerCfg([string[]]$Arguments) {
 }
 
 function New-BlankIcon([string]$Path) {
-    # 완전히 투명한 아이콘(16/32/48픽셀)을 직접 만듦
+    # 투명한 아이콘(16/32/48픽셀)을 직접 만듦
     $images = foreach ($size in 16, 32, 48) {
         $mask = [int]([Math]::Ceiling($size / 32) * 4) * $size
         $b = New-Object byte[] (40 + $size * $size * 4 + $mask)
@@ -351,6 +351,8 @@ function New-BlankIcon([string]$Path) {
         [BitConverter]::GetBytes($size).CopyTo($b, 4)
         [BitConverter]::GetBytes($size * 2).CopyTo($b, 8)
         $b[12] = 1; $b[14] = 32
+        # 투명도가 전부 0이면 윈도우가 투명도 정보가 없다고 보고 검게 그릴 수 있어, 한 점만 거의 투명(1/255)하게 둠
+        $b[43] = 1
         for ($i = $b.Length - $mask; $i -lt $b.Length; $i++) { $b[$i] = 255 }
         , @{ Size = $size; Bytes = $b }
     }
@@ -368,6 +370,25 @@ function New-BlankIcon([string]$Path) {
     $w.Flush()
     New-Item -ItemType Directory -Path (Split-Path $Path) -Force -ErrorAction Stop | Out-Null
     [IO.File]::WriteAllBytes($Path, $ms.ToArray())
+}
+
+function Reset-IconCache {
+    # 윈도우가 저장해 둔 아이콘 그림을 지워 새로 그리게 함 (자동으로 다시 만들어지는 파일)
+    $session = (Get-Process -Id $PID).SessionId
+    Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session } | Stop-Process -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Milliseconds 500
+    Get-ChildItem -LiteralPath "$env:LOCALAPPDATA\Microsoft\Windows\Explorer" -Filter 'iconcache*.db' -Force -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath "$env:LOCALAPPDATA\IconCache.db" -Force -ErrorAction SilentlyContinue
+    Start-Sleep -Seconds 2
+    if (-not (Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session })) { Start-Process explorer.exe }
+}
+
+function Repair-Icons {
+    Write-Step '바로가기 아이콘 검은 네모 고치기'
+    & $SettingActions['NoShortcutArrow']['Off']
+    Write-Ok '원래 화살표 아이콘으로 되돌렸습니다'
+    Write-Warn '검은 네모가 남아 있으면 PC를 다시 시작하세요.'
 }
 
 function Get-OneDriveUninstall {
@@ -449,11 +470,12 @@ $SettingActions = @{
     }
     NoShortcutArrow  = @{
         On  = {
-            $icon = Join-Path $env:ProgramData 'OneClickSetup\blank.ico'
+            $icon = Join-Path $env:ProgramData 'OneClickSetup\blank2.ico'
             New-BlankIcon $icon
             Set-Reg $ShellIcons '29' "$icon,0" 'String'
+            Reset-IconCache
         }
-        Off = { Remove-Reg $ShellIcons '29' }
+        Off = { Remove-Reg $ShellIcons '29'; Reset-IconCache }
     }
     NotificationsOff = @{
         On  = { Set-Reg $ToastKey 'ToastEnabled' 0 }
@@ -571,6 +593,7 @@ try { Start-Transcript -Path (Join-Path $PSScriptRoot 'log.txt') -Append -ErrorA
 try {
     switch ($Mode) {
         'Backup' { Backup-Drivers }
+        'FixIcons' { Repair-Icons }
         'Undo' { Show-Result @(Set-WindowsSettings 'Off') }
         default { Invoke-Setup }
     }
